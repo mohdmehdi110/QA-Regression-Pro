@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "qa-regression": {
+      "type": "stdio",
+      "command": "/usr/local/bin/node",
+      "args": ["/Users/mohdmehdi/QA-Regression-Pro/mcp/server.mjs"]
+    }
+  }
+}

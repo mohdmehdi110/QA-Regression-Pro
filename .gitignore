@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Playwright generated files
+playwright-report/
+test-results/
+
+# System files
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local environment configuration
+envs/
+.mcp.json
+
+# macOS
+.DS_Store
+
+# Generated QA reports
+reports/
