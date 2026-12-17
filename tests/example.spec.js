@@ -1,7 +1,7 @@
 
 import { test, expect } from '@playwright/test';
 
-const websiteURL = 'https://test-psa-dev.pantheonsite.io/';
+const websiteURL = process.env.BASE_URL;
 
 test.describe('PSA Drupal Website - Full Site Scan', () => {
 

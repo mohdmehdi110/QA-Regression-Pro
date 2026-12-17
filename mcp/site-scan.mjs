@@ -104,6 +104,213 @@ async function pageFunctional(page, url, add, rows) {
   rec('Valid mailto links', d.badMail, `${d.badMail} mailto links ka format galat hai`);
 }
 
+
+function summarizeLocators(inventory) {
+  const summary = {
+    totalElements: inventory.length,
+    totalCandidates: 0,
+    exactMatches: 0,
+    reusableExactMatches: 0,
+    ambiguous: 0,
+    failed: 0,
+    strategies: {}
+  };
+
+  const reusableStrategies = [
+    'getByRole',
+    'getByLabel',
+    'getByPlaceholder',
+    'getByTestId'
+  ];
+
+  for (const item of inventory) {
+    for (const candidate of item.candidates) {
+      summary.totalCandidates++;
+
+      const strategy = candidate.strategy;
+
+      if (!summary.strategies[strategy]) {
+        summary.strategies[strategy] = {
+          total: 0,
+          exact: 0,
+          ambiguous: 0,
+          failed: 0
+        };
+      }
+
+      const stats = summary.strategies[strategy];
+      stats.total++;
+
+      if (candidate.matchesOriginalElement) {
+        summary.exactMatches++;
+        stats.exact++;
+
+        if (reusableStrategies.includes(strategy)) {
+          summary.reusableExactMatches++;
+        }
+      } else if (candidate.matchCount > 1) {
+        summary.ambiguous++;
+        stats.ambiguous++;
+      } else {
+        summary.failed++;
+        stats.failed++;
+      }
+    }
+  }
+
+  return summary;
+}
+
+async function discoverLocators(page, url) {
+  const elements = await page.evaluate(() => {
+    const selector = [
+      'a[href]', 'button',
+      'input:not([type="hidden"])',
+      'select', 'textarea',
+      '[role="button"]', '[role="link"]',
+      '[role="checkbox"]', '[role="radio"]',
+      '[role="tab"]', '[role="menuitem"]'
+    ].join(',');
+
+    return [...document.querySelectorAll(selector)].map((el, index) => {
+      const marker = `qa-scan-${index}`;
+      el.setAttribute('data-qa-scan-id', marker);
+
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute('type') || '').toLowerCase();
+      const label = el.labels?.length
+        ? [...el.labels].map((item) => item.innerText.trim()).join(' ')
+        : '';
+      const name = (
+        el.getAttribute('aria-label') ||
+        label ||
+        el.innerText ||
+        el.getAttribute('placeholder') ||
+        el.getAttribute('title') ||
+        el.getAttribute('alt') ||
+        el.value ||
+        ''
+      ).trim().replace(/\s+/g, ' ').slice(0, 150);
+      const role = el.getAttribute('role') ||
+        (tag === 'a' ? 'link' :
+          tag === 'button' || ['submit', 'button', 'reset', 'image'].includes(type) ? 'button' :
+            tag === 'textarea' ? 'textbox' :
+              tag === 'select' ? 'combobox' :
+                tag === 'input' ? ({
+                  checkbox: 'checkbox',
+                  radio: 'radio',
+                  search: 'searchbox',
+                  number: 'spinbutton'
+                }[type] || 'textbox') : '');
+
+      return {
+        marker,
+        tag,
+        type,
+        role,
+        name,
+        label,
+        placeholder: el.getAttribute('placeholder') || '',
+        testId: el.getAttribute('data-testid') ||
+          el.getAttribute('data-test') ||
+          el.getAttribute('data-qa') || ''
+      };
+    });
+  });
+
+  const inventory = [];
+
+  try {
+    for (const element of elements) {
+      const candidates = [];
+      if (element.role && element.name) {
+        candidates.push({ strategy: 'getByRole', role: element.role, name: element.name });
+      }
+      if (element.label) candidates.push({ strategy: 'getByLabel', value: element.label });
+      if (element.placeholder) {
+        candidates.push({ strategy: 'getByPlaceholder', value: element.placeholder });
+      }
+      if (element.testId) candidates.push({ strategy: 'getByTestId', value: element.testId });
+      candidates.push({
+        strategy: 'css',
+        value: `[data-qa-scan-id="${element.marker}"]`
+      });
+
+      for (const candidate of candidates) {
+        try {
+          let locator;
+          if (candidate.strategy === 'getByRole') {
+            locator = page.getByRole(candidate.role, { name: candidate.name, exact: true });
+          } else if (candidate.strategy === 'getByLabel') {
+            locator = page.getByLabel(candidate.value, { exact: true });
+          } else if (candidate.strategy === 'getByPlaceholder') {
+            locator = page.getByPlaceholder(candidate.value, { exact: true });
+          } else if (candidate.strategy === 'getByTestId') {
+            locator = page.getByTestId(candidate.value);
+          } else {
+            locator = page.locator(candidate.value);
+          }
+
+          candidate.matchCount = await locator.count();
+          candidate.unique = candidate.matchCount === 1;
+          candidate.matchesOriginalElement =
+            candidate.unique &&
+            await locator.getAttribute('data-qa-scan-id') === element.marker;
+        } catch {
+          candidate.matchCount = 0;
+          candidate.unique = false;
+          candidate.matchesOriginalElement = false;
+        }
+      }
+
+            const priority = [
+        'getByRole',
+        'getByLabel',
+        'getByPlaceholder',
+        'getByTestId'
+      ];
+
+      const recommended = priority
+        .map(strategy => candidates.find(candidate =>
+          candidate.strategy === strategy &&
+          candidate.unique &&
+          candidate.matchesOriginalElement
+        ))
+        .find(Boolean);
+      let recommendedCode = null;
+
+      if (recommended?.strategy === 'getByRole') {
+        recommendedCode = `page.getByRole('${recommended.role}', { name: ${JSON.stringify(recommended.name)}, exact: true })`;
+      } else if (recommended?.strategy === 'getByLabel') {
+        recommendedCode = `page.getByLabel(${JSON.stringify(recommended.value)}, { exact: true })`;
+      } else if (recommended?.strategy === 'getByPlaceholder') {
+        recommendedCode = `page.getByPlaceholder(${JSON.stringify(recommended.value)}, { exact: true })`;
+      
+      } else if (recommended?.strategy === 'getByTestId') {
+        recommendedCode = `page.getByTestId(${JSON.stringify(recommended.value)})`;
+      }
+      inventory.push({
+        page: url,
+        element: element.tag,
+        type: element.type,
+        role: element.role,
+        name: element.name,
+        recommendedLocator: recommended || null,
+        recommendedCode,
+        candidates
+      });
+    }
+  } finally {
+    await page.evaluate(() => {
+      document.querySelectorAll('[data-qa-scan-id]').forEach((element) => {
+        element.removeAttribute('data-qa-scan-id');
+      });
+    });
+  }
+
+  return inventory;
+}
+
 async function homeFunctional(context, startUrl, add, rows) {
   const page = await context.newPage();
   const rec = (check, result, detail = '') => {
@@ -111,8 +318,12 @@ async function homeFunctional(context, startUrl, add, rows) {
     if (result === 'Fail') add('Low', startUrl, 'Functional', `${check}: ${detail}`);
   };
   try {
-    await page.goto(startUrl, { waitUntil: 'load', timeout: 30000 });
-
+    console.log('[SCAN] Home page loading...');
+    await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    console.log('[SCAN] Mobile menu check starting...');
+    console.log('[SCAN] Home page loaded');
+    console.log('[SCAN] Starting search check...');
+console.log('[SCAN] Home page loaded');
     try {
       const box = page.locator(
         'input[type="search"], input[name="q"], input[name="s"], input[name="search"], input[name="query"], input[placeholder*="search" i]'
@@ -120,7 +331,7 @@ async function homeFunctional(context, startUrl, add, rows) {
       if (await box.count()) {
         const before = page.url();
         await box.fill('test', { timeout: 5000 });
-        await Promise.all([page.waitForLoadState('load', { timeout: 15000 }).catch(() => {}), box.press('Enter')]);
+        await Promise.all([page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {}), box.press('Enter')]);
         await page.waitForTimeout(1500);
         if (page.url() !== before) rec('Search works', 'Pass');
         else rec('Search works', 'Info', 'URL change nahi hua (AJAX search ho sakta hai), manually check karo');
@@ -130,11 +341,14 @@ async function homeFunctional(context, startUrl, add, rows) {
     }
 
     try {
-      await page.goto(startUrl, { waitUntil: 'load', timeout: 30000 });
+      await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      console.log('[SCAN] Mobile menu check starting...');
       await page.setViewportSize({ width: 375, height: 812 });
       const toggle = page.locator(
         'button[aria-label*="menu" i], [class*="hamburger" i], [class*="menu-toggle" i], [class*="nav-toggle" i], [class*="navbar-toggler" i]'
       ).filter({ visible: true }).first();
+      console.log('[SCAN] Checking toggle locator...');
+      console.log('[SCAN] Toggle count:', await toggle.count());
       if (await toggle.count()) {
         const count = () => page.locator('nav a:visible').count();
         const before = await count();
@@ -208,6 +422,7 @@ export async function scanSite(startUrl, maxPages = 10) {
   const issues = [];
   const perfRows = [];
   const funcRows = [];
+  const locatorInventory = [];
   const allLinks = new Map();
   const add = (severity, page, category, detail) => issues.push({ severity, page, category, detail });
   if (start.protocol !== 'https:') add('Medium', start.href, 'Security', 'Site HTTPS use nahi kar rahi');
@@ -239,7 +454,7 @@ export async function scanSite(startUrl, maxPages = 10) {
       const before = issues.length;
       try {
         const t0 = Date.now();
-        const resp = await page.goto(url, { waitUntil: 'load', timeout: 30000 });
+        const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
         row.loadMs = Date.now() - t0;
         row.status = resp ? resp.status() : 0;
         if (row.status >= 400) add('High', url, 'HTTP status', `Page ne ${row.status} diya`);
@@ -301,9 +516,12 @@ export async function scanSite(startUrl, maxPages = 10) {
         }
 
         await pageFunctional(page, url, add, funcRows);
+        const discovered = await discoverLocators(page, url);
+locatorInventory.push(...discovered);
 
         for (const v of VIEWPORTS) {
           await page.setViewportSize({ width: v.width, height: v.height });
+          console.log('[SCAN] Viewport set, checking menu toggle...');
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
           row[v.name] = overflow ? 'Fail' : 'Pass';
           if (overflow) add('Medium', url, 'Responsive', `${v.name} (${v.width}px) par horizontal scroll aa raha hai`);
@@ -317,37 +535,63 @@ export async function scanSite(startUrl, maxPages = 10) {
 
       if (consoleErrors.length) add('Medium', url, 'Console', `${consoleErrors.length} console error: ${first(consoleErrors, 2)}`);
       if (jsErrors.length) add('High', url, 'JavaScript', `${jsErrors.length} JS exception: ${first(jsErrors, 2)}`);
-      if (failed.length) add('Medium', url, 'Network', `${failed.length} request fail hui: ${first(failed)}`);
-      row.issues = issues.length - before;
-      pages.push(row);
-    }
-
-    const links = [...allLinks.keys()].slice(0, 300);
-    for (let i = 0; i < links.length; i += 5) {
-      await Promise.all(links.slice(i, i + 5).map(async (l) => {
-        let status = 0, error = '';
-        try {
-          let r = await context.request.fetch(l, { method: 'HEAD', timeout: 15000, failOnStatusCode: false });
-          status = r.status();
-          if (status >= 400) {
-            r = await context.request.fetch(l, { method: 'GET', timeout: 15000, failOnStatusCode: false });
+            const links = [...allLinks.keys()].slice(0, 300);
+      for (let i = 0; i < links.length; i += 5) {
+        await Promise.all(links.slice(i, i + 5).map(async (l) => {
+          let status = 0, error = '';
+          try {
+            let r = await context.request.fetch(l, {
+              method: 'HEAD',
+              timeout: 15000,
+              failOnStatusCode: false
+            });
             status = r.status();
+
+            if (status >= 400 && status !== 405 && status !== 501) {
+              r = await context.request.fetch(l, {
+                method: 'GET',
+                timeout: 15000,
+                failOnStatusCode: false
+              });
+              status = r.status();
+            } else if (status === 405 || status === 501) {
+              r = await context.request.fetch(l, {
+                method: 'GET',
+                timeout: 15000,
+                failOnStatusCode: false
+              });
+              status = r.status();
+            }
+          } catch (e) {
+            error = e.message.split('\n')[0];
           }
-        } catch (e) { error = e.message.split('\n')[0]; }
-        const internal = l.startsWith(origin);
-        const foundOn = [...allLinks.get(l)][0];
-        let result = 'OK';
-        if (status === 0 || status >= 400) {
-          if (RESTRICTED.includes(status)) {
-            result = 'Restricted (manually check karo)';
-            add('Low', foundOn, 'Link', `${status} mila (bot-block ho sakta hai): ${l}`);
-          } else {
-            result = 'Broken';
-            add(internal ? 'High' : 'Medium', foundOn, 'Broken link', `${status || error}: ${l}`);
+
+          const internal = l.startsWith(origin);
+          const foundOn = [...allLinks.get(l)][0];
+          let result = 'OK';
+
+          if (status === 0) {
+            result = 'Unverified (Timeout/Error)';
+            add('Low', foundOn, 'Link Check Warning', `${error || 'No response'}: ${l}`);
+          } else if (status >= 400) {
+            if (RESTRICTED.includes(status)) {
+              result = 'Restricted (manually check karo)';
+              add('Low', foundOn, 'Link', `${status} mila (bot-block ho sakta hai): ${l}`);
+            } else {
+              result = 'Broken';
+              add(internal ? 'High' : 'Medium', foundOn, 'Broken link', `${status}: ${l}`);
+            }
           }
-        }
-        linkResults.push({ url: l, status: status || 'Error', type: internal ? 'Internal' : 'External', foundOn, result });
-      }));
+
+          linkResults.push({
+            url: l,
+            status: status || 'Error',
+            type: internal ? 'Internal' : 'External',
+            foundOn,
+            result
+          });
+        }));
+      }
     }
   } finally {
     await browser.close();
@@ -359,10 +603,35 @@ export async function scanSite(startUrl, maxPages = 10) {
 
   await fs.mkdir(OUT_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
-  const file = path.join(OUT_DIR, `regression-${start.hostname}-${stamp}.xlsx`);
-  await writeExcel(file, { site: start.href, verdict, counts, pages: pages.length, links: linkResults.length }, pages, issues, linkResults, perfRows, funcRows);
+  const locatorFile = path.join(
+  OUT_DIR,
+  `locators-${start.hostname}-${stamp}.json`
+);
 
-  const avg = (k) => (perfRows.length ? Math.round(perfRows.reduce((s, r) => s + (r[k] || 0), 0) / perfRows.length) : 0);
+const locatorSummary = summarizeLocators(locatorInventory);
+
+await fs.writeFile(
+  locatorFile,
+  JSON.stringify(locatorInventory, null, 2),
+  'utf8'
+);
+
+const summaryFile = path.join(
+  OUT_DIR,
+  `locator-summary-${start.hostname}-${stamp}.json`
+);
+
+await fs.writeFile(
+  summaryFile,
+  JSON.stringify(locatorSummary, null, 2),
+  'utf8'
+);
+
+const file = path.join(OUT_DIR, `regression-${start.hostname}-${stamp}.xlsx`);
+await writeExcel(file, { site: start.href, verdict, counts, pages: pages.length, links: linkResults.length }, pages, issues, linkResults, perfRows, funcRows);
+await writeExcel(file, { site: start.href, verdict, counts, pages: pages.length, links: linkResults.length }, pages, issues, linkResults, perfRows, funcRows, locatorInventory);
+const avg = (k) => (perfRows.length ? Math.round(perfRows.reduce((s, r) => s + (r[k] || 0), 0) / perfRows.length) : 0);
+
   const funcFails = funcRows.filter((r) => r.result === 'Fail').length;
   const top = issues.filter((i) => i.severity === 'High').slice(0, 5)
     .map((i) => `- [${i.category}] ${i.detail} (${i.page})`);
@@ -373,14 +642,17 @@ export async function scanSite(startUrl, maxPages = 10) {
     `Issues: High ${counts.High} | Medium ${counts.Medium} | Low ${counts.Low}`,
     `Performance (avg): TTFB ${avg('ttfb')}ms | LCP ${avg('lcp')}ms | Load ${avg('load')}ms`,
     `Functional checks failed: ${funcFails}`,
+    `Locator elements: ${locatorSummary.totalElements}`,
+    `Locator candidates: ${locatorSummary.totalCandidates}`,
+    `Exact matches: ${locatorSummary.exactMatches} | Reusable exact: ${locatorSummary.reusableExactMatches} | Ambiguous: ${locatorSummary.ambiguous} | Failed: ${locatorSummary.failed}`,
     ...(top.length ? ['', 'Top High issues:', ...top] : []),
     '',
-    `Excel report: ${file}`
-  ].join('\n');
-  return { file, verdict, counts, text };
+    `Excel report: ${file}`,
+    `Locator inventory: ${locatorFile}`
+].join('\n');
+  return { file, verdict, counts, text, locatorFile, summaryFile, locatorSummary };
 }
-
-async function writeExcel(file, meta, pages, issues, links, perfRows = [], funcRows = []) {
+async function writeExcel(file, meta, pages, issues, links, perfRows = [], funcRows = [], locatorInventory = []) {
   const wb = new ExcelJS.Workbook();
   const style = (ws) => {
     const h = ws.getRow(1);
@@ -450,6 +722,31 @@ async function writeExcel(file, meta, pages, issues, links, perfRows = [], funcR
   });
 
   addExtraSheets(wb, perfRows, funcRows);
+      const loc = wb.addWorksheet('Recommended Locators');
+    loc.columns = [
+      { header: 'Page', key: 'page', width: 55 },
+      { header: 'Element', key: 'element', width: 15 },
+      { header: 'Type', key: 'type', width: 15 },
+      { header: 'Role', key: 'role', width: 18 },
+      { header: 'Name', key: 'name', width: 40 },
+      { header: 'Recommended Strategy', key: 'strategy', width: 25 },
+      { header: 'Playwright Code', key: 'code', width: 90 }
+    ];
+    style(loc);
+
+    locatorInventory
+      .filter(x => x.recommendedLocator && x.recommendedCode)
+      .forEach(x => {
+        loc.addRow({
+          page: x.page,
+          element: x.element,
+          type: x.type,
+          role: x.role,
+          name: x.name,
+          strategy: x.recommendedLocator.strategy,
+          code: x.recommendedCode
+        });
+      });
   await wb.xlsx.writeFile(file);
 }
 
