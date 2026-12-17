@@ -26,3 +26,15 @@ envs/
 
 # Generated QA reports
 reports/
+# Backup files
+*.backup.mjs
+*.before-timeout-fix.mjs
+*locator-backup.mjs
+
+# Generated ZIP reports
+QA-Regression-Report*.zip
+
+# Additional generated reports folder
+reports 2/
+
+
